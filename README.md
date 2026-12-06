@@ -456,6 +456,9 @@ possible.
 You can also set a suffix, which is appended to the tag. Use the
 `suffixes` entry.
 
+If you are not sure, how the tags look like, refer to the log. When WeeWX
+starts, it reports the names of the tags there.
+
 Tag | Unit | Description
 ----|------|-------------
 `prefixVoltage` | V | voltage

@@ -17,6 +17,7 @@ import sys
 import traceback
 import os.path
 import http.client
+import re
 
 try:
     from e3dc import E3DC,AuthenticationError,CommunicationError,FrameError,PollError,SendError
@@ -669,6 +670,7 @@ class DTUThread(BaseThread):
         super(DTUThread, self).__init__(thread_name, protocol)
         self.address = address
         self.query_interval = weeutil.weeutil.to_float(query_interval)
+        self.cloud_upload_pause_duration = 20.0
         self.mqtt_queue = mqtt_queue
         self.mqtt_topic = mqtt_topic
         self.last_energy = dict()
@@ -843,6 +845,7 @@ class DTUThread(BaseThread):
             dtu = None
             last_status = 0
             failure_wait = 60
+            pause = self.cloud_upload_pause_duration-10.0
             while self.running:
                 # open connection to DTU
                 if dtu is None:
@@ -853,10 +856,22 @@ class DTUThread(BaseThread):
                     reply = asyncio.run(self.read_data(dtu))
                     if reply:
                         self.process_reply(reply)
+                        # Do not poll around 5 minutes border
+                        # Note: Those 5 minutes are a Hoymiles specific value,
+                        #       not the WeeWX archive interval.
+                        # Refer to "cloud upload pause duration" in
+                        # https://github.com/suaveolent/ha-hoymiles-wifi
+                        # for more information.
+                        ti = (reply.timestamp+self.query_interval)%300
+                        if pause<ti<290.0:
+                            ti = self.query_interval
+                        else:
+                            ti = (300.0 if ti>pause else 0.0)+pause-ti+self.query_interval
                         failure_wait = 60
                     else:
                         dtu = None
-                    self.evt.wait(self.query_interval)
+                        ti = 32
+                    self.evt.wait(ti)
                 else:
                     # opening connection failed
                     self.evt.wait(failure_wait)
@@ -1077,11 +1092,13 @@ class ShellyThread(BaseThread):
                     prefix = prefixes[id]
                 except (TypeError, LookupError):
                     prefix = '%s%s' % (thread_name.lower(),id)
+                prefix = re.sub('[^a-zA-Z0-9_]','_',prefix)
                 # get the observation type suffix, if any
                 try:
                     suffix = suffixes[id]
                 except (TypeError, LookupError):
                     suffix = ''
+                suffix = re.sub('[^a-zA-Z0-9_]','_',suffix)
                 # set observation type dictionary entries
                 obss = ShellyThread.COMPONENTS[comp]
                 if comp in {'switch','pm1'}:
