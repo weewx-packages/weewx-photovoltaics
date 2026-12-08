@@ -318,6 +318,13 @@ class Cache(list):
         """ get the actual cache """
         return self[self.pointer:]+self[:self.pointer]
     
+    def getn(self, n=3):
+        """ get the last n elements """
+        if self.pointer>=n:
+            return self[self.pointer-n:self.pointer]
+        else:
+            return self[-n+self.pointer:]+self[:self.pointer]
+    
     def set_ready(self, wait):
         """ mark the cache to be written after `wait` calls """
         if self.wait<0: self.wait += wait+self.silence
@@ -559,7 +566,8 @@ table = [('dateTime',             'INTEGER NOT NULL UNIQUE PRIMARY KEY'),
          ('solarPath',            'REAL'),
          ('radiation',            'REAL'),
          ('maxSolarRad',          'REAL'),
-         ('gridFrequency',        'REAL')] + [
+         ('gridFrequency',        'REAL'),
+         ('gridFrequencyAlert',   'INTEGER')] + [
          (E3DC_OBS[key][0],'REAL') for key in E3DC_OBS] + [
          (MYPV_OBS[key][0],'REAL') for key in MYPV_OBS] + [
          (NETZFREQUENZMESSUNGDE_OBS[key][0],'REAL') for key in NETZFREQUENZMESSUNGDE_OBS]
@@ -1881,11 +1889,28 @@ class E3dcService(StdService):
             self.last_archive_pressure = None  # mbar
         self.last_almanac_error = time.time()-300
         # tolerances
-        freq_limits = config_dict.get('E3DC',dict()).get('grid_frequency_limits')
+        self.grid_frequency_decimals = weeutil.weeutil.to_int(config_dict.get('E3DC',dict()).get('grid_frequency_decimals',0))
+        freq_limits = config_dict.get('E3DC',dict()).get('grid_frequency_alert_limits')
         try:
-            self.grid_frequency_limits = (float(freq_limits[0]),float(freq_limits[1]))
+            freq_limits = [float(i) for i in freq_limits]
+            if len(freq_limits)==3:
+                freq_limits += [0.0,100.0,300]
+            if len(freq_limits)!=6:
+                logerr("'grid_frequency_alert_limits' requires a list of 3 or 6 numbers. Using defaults.")
+                raise ValueError("too short")
+            self.grid_frequency_alert_limits = tuple(freq_limits)
         except (TypeError,ValueError,LookupError):
-            self.grid_frequency_limits = (49.82,50.18)
+            self.grid_frequency_alert_limits = (49.95,50.05,900,49.90,50.10,300)
+        freq_limits = config_dict.get('E3DC',dict()).get('grid_frequency_emergency_limits')
+        try:
+            self.grid_frequency_emergency_limits = (float(freq_limits[0]),float(freq_limits[1]))
+        except (TypeError,ValueError,LookupError):
+            self.grid_frequency_emergency_limits = (49.80,50.20)
+        if self.grid_frequency_decimals>=2:
+            loginf("frequency alert state: <%s Hz or >%s Hz for %s seconds, or <%s Hz or >%s Hz for %s seconds" % (
+                self.grid_frequency_alert_limits))
+        loginf("frequency emergency state: <%s Hz or >%s Hz" % (
+            self.grid_frequency_emergency_limits))
         volt_limits = config_dict.get('E3DC',dict()).get('grid_voltage_limits')
         try:
             self.grid_voltage_limits = (float(volt_limits[0]),float(volt_limits[1]))
@@ -1922,6 +1947,7 @@ class E3dcService(StdService):
         else:
             self.grid_frequency_not = False
         self.last_grid_frequency_condition = None
+        self.grid_frequency_alert = [0, None, None, 0]
         # cache
         self.path = os.path.join(
             config_dict['WEEWX_ROOT'],
@@ -2166,8 +2192,16 @@ class E3dcService(StdService):
             event.packet['gridFrequency'] = None if condition else event.packet.get(self.grid_frequency_source)
             # check grid frequency range
             try:
+                if self.grid_frequency_decimals>=2:
+                    # At least 2 decimals of frequency reading are required
+                    # to perform the comprehensive checks
+                    old_alert, new_alert = self.check_grid_frequency()
+                    event.packet['gridFrequencyAlert'] = new_alert
+                else:
+                    # Otherwise do a simple check
+                    new_alert = 0 if self.grid_frequency_emergency_limits[0]<=event.packet['gridFrequency']<=self.grid_frequency_emergency_limits[1] else 3
                 if 'pmGridOkDur' in event.packet:
-                    if event.packet['gridFrequency'] is not None and not self.grid_frequency_limits[0]<=event.packet['gridFrequency']<=self.grid_frequency_limits[1]:
+                    if new_alert is not None and new_alert>0:
                         # Grid frequency out of range
                         event.packet['pmGridOkDur'] = 0.0
                         # Set cache output counter
@@ -2178,7 +2212,8 @@ class E3dcService(StdService):
             # write cache if necessary
             if self.grid_frequency_cache.is_ready():
                 self._write_cache(self.grid_frequency_cache.get(),
-                                   'frequency.log')
+                                   'frequency.log',
+                                   self.grid_frequency_decimals)
             # remember the last condition
             # Note: You cannot use the variable `condition` here, because
             #       that would pass the value endlessly.
@@ -2315,7 +2350,89 @@ class E3dcService(StdService):
             if time.time()>=self.last_almanac_error+300:
                 logerr("almanac error: %s" % e)
                 self.last_almanac_error = time.time()
+    
+    def check_grid_frequency(self):
+        """ check grid frequency
         
+            Alert state:
+            - 0: normal
+            - 1: alert 1
+            - 2: alert 2
+            - 3: emergency
+            
+            Note: These checks can only be performed if at least 2 decimals
+                  of frequency are available.
+            
+            limit according to Commission Regulation (EU) 2017/1485
+            - continental Europe: ±50 mHz, 5 min.
+            - GB: ±200 mHz, 10 min.
+            - IE/NI: ±200 mHz, 10 min.
+            - north Europe: ±100 mHz, 5 min.
+            
+            https://www.netztransparenz.de/xspproxy/api/staticfiles/ntp-relaunch/dokumente/strommarktdesign/emergency%20and%20restoration/veroeffentlichung_systemschutzplan/systemschutzplan_der_uenb_2020_hauptdokument.pdf
+            section 7.1, page 13:
+            alert state condition is >±50 mHz for 15 min.
+            or >±100 mHz for 5 min.
+
+        """
+        # get the active alert
+        old_alert = self.grid_frequency_alert[0]
+        # get the last 3 frequency readings
+        cache = self.grid_frequency_cache.getn(3)
+        freq = [i[1] for i in cache if i is not None and i[1] is not None]
+        # If there are no valid readings, return
+        if not freq: return old_alert, None
+        # get the average of the 3 readings
+        freq = sum(freq)/len(freq)
+        # get the last timestamp
+        timestamp = cache[-1][0]
+        if not timestamp: timestamp = time.time()
+        # perform checks
+        if self.grid_frequency_alert_limits[0]<=freq<=self.grid_frequency_alert_limits[1]:
+            # standard grid frequency range according to Commission Regulation (EU) 2017/1485
+            # 49.95 to 50.05 --> Ok
+            if timestamp-300>=self.grid_frequency_alert[3]:
+                self.grid_frequency_alert = [0, None, None, 0]
+        elif self.grid_frequency_alert_limits[3]<=freq<=self.grid_frequency_alert_limits[4]:
+            # 49.90 to 49.95 or 50.05 to 50.10 --> 15 min. Ok
+            if self.grid_frequency_alert[1] is None:
+                self.grid_frequency_alert[1] = timestamp
+            diff = timestamp - self.grid_frequency_alert[1]
+            if diff>=self.grid_frequency_alert_limits[2]+300:
+                # default: after 20 min.
+                self.grid_frequency_alert[0] = 2
+            elif diff>=self.grid_frequency_alert_limits[2] and self.grid_frequency_alert[0]<2:
+                # default: after 15 min.
+                self.grid_frequency_alert[0] = 1
+            self.grid_frequency_alert[2] = None
+            self.grid_frequency_alert[3] = timestamp
+        elif self.grid_frequency_emergency_limits[0]<=freq<=self.grid_frequency_emergency_limits[1]:
+            # 49.80 to 49.90 or 50.10 to 40.20 --> 5 min. Ok
+            if self.grid_frequency_alert[1] is None:
+                self.grid_frequency_alert[1] = timestamp
+            if self.grid_frequency_alert[2] is None:
+                self.grid_frequency_alert[2] = timestamp
+            diff = timestamp - self.grid_frequency_alert[2]
+            if diff>=self.grid_frequency_alert_limits[5]+300:
+                # default: after 10 minutes
+                self.grid_frequency_alert[0] = 2
+            elif diff>=self.grid_frequency_alert_limits[5] and self.grid_frequency_alert[0]<2:
+                # default: after 5 minutes
+                self.grid_frequency_alert[0] = 1
+            self.grid_frequency_alert[3] = timestamp
+        else:
+            # <49.80 or >50.20, 30s --> emergency state
+            if self.grid_frequency_alert[1] is None or self.grid_frequency_alert[1]>timestamp-1200:
+                self.grid_frequency_alert[1] = timestamp - 1200
+            if self.grid_frequency_alert[2] is None or self.grid_frequency_alert[2]>timestamp-600:
+                self.grid_frequency_alert[2] = timestamp - 600
+            self.grid_frequency_alert[0] = 3
+            self.grid_frequency_alert[3] = timestamp
+        if old_alert!=self.grid_frequency_alert[0]:
+            # alert state changed
+            loginf('grid frequency alert state changed to %s' % self.grid_frequency_alert[0])
+        return old_alert, self.grid_frequency_alert[0]
+    
     def dbm_init(self, engine, binding, binding_found):
         self.accumulator = None
         self.old_accumulator = None
@@ -2374,7 +2491,7 @@ class E3dcService(StdService):
         new_accumulator = weewx.accum.Accum(weeutil.weeutil.TimeSpan(start_ts, end_ts))
         return new_accumulator
     
-    def _write_cache(self, cache, fn):
+    def _write_cache(self, cache, fn, decimals):
         """ write the grid frequency cache to a file
         
             This is done after the grid frequency got out of range. It 
@@ -2384,14 +2501,18 @@ class E3dcService(StdService):
             not useful in this case because it is too long a time.
         """
         fn = os.path.join(self.path, fn)
+        conv = '%%.%sf' % (decimals if decimals is not None else 3)
         def _write():
             try:
-                s = ['#----------------------------------\n']
+                s = [
+                    '#----------------------------------\n',
+                    '# saved at %s\n' % time.strftime('%Y-%m-%dT%H:%M:%S%z',time.localtime())
+                ]
                 for rec in cache:
                     if rec:
                         s.append('%s;%s\n' % (
-                            time.strftime('%Y-%m-%dT%H:%M:%S%z',time.localtime(rec[0])),
-                            ';'.join(['%.3f']*len(rec)) % rec
+                            time.strftime('%Y-%m-%dT%H:%M:%S%z',time.localtime(rec[0])) if rec[0] else 'unknown',
+                            ';'.join([((conv if isinstance(i,float) else '%s') % i) for i in rec])
                         ))
                 with open(fn, 'at') as f:
                     f.write(''.join(s))
@@ -2480,6 +2601,10 @@ class E3dcUnits(StdService):
         weewx.units.obs_group_dict.setdefault('gridFrequency','group_frequency')
         log_dict['gridFrequency'] = 'group_frequency'
         weewx.defaults.defaults['Labels']['Generic'].setdefault('gridFrequency','Grid frequency')
+        #weewx.units.obs_group_dict.setdefault('gridFrequencyAlert',None)
+        log_dict['gridFrequencyAlert'] = None
+        weewx.defaults.defaults['Labels']['Generic'].setdefault('gridFrequencyAlert','Grid frequency alert')
+        _accum['gridFrequencyAlert'] = ACCUM_MAX
         if 'ephem' in sys.modules:
             weewx.units.obs_group_dict['solarAzimuth'] = 'group_direction'
             weewx.units.obs_group_dict['solarAltitude'] = 'group_direction'

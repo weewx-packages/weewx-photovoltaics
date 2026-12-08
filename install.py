@@ -7,6 +7,9 @@ from weeutil.config import config_from_str
 
 CONFIG = """[E3DC]
     grid_frequency_source = heataccuMainsFrequency, epGridConnectedDur
+    grid_frequency_decimals = 3
+    grid_frequency_alert_limits = 49.95,50.05,900,49.90,50.10,300
+    grid_frequency_emergency_limits = 49.80,50.20
     [[Netzfrequenzmessung]]
         # for European grid only
         # see https://www.netzfrequenzmessung.de for terms of use

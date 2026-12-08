@@ -126,7 +126,9 @@ control panel of the device first. It is different from the user password.
 
 [E3DC]
     grid_frequency_source = heataccuMainsFrequency, epGridConnectedDur
-    grid_frequency_limits = 49.82,50.18
+    grid_frequency_decimals = 3
+    grid_frequency_alert_limits = 49.95,50.05,300
+    grid_frequency_emergencylimits = 49.80,50.20
     [[Netzfrequenzmessung]]
         # for European grid only
         # see https://www.netzfrequenzmessung.de for terms of use
@@ -194,12 +196,29 @@ control panel of the device first. It is different from the user password.
   an observation type. If its value is above 0.0 the condition is true.
   Prepend the name of the observation type by `!` to invert the
   condition. There is no default.
-* `grid_frequency_limits`: limits of grid frequency. Optional. If provided,
+* `grid_frequency_decimals`: Valid decimals of the frequency reading.
+  If the measuring device returns 1 decimal only, simplified checks
+  for the frequency limits are performed.
+* `grid_frequency_alert_limits`: limits of the standard grid frequency
+  range and alert state trigger time in seconds, 2 different limits
+  possible, default `49.95,50.05,900,49.90,50.10,300`, which means
+  if the frequency is below 49.95 or above 50.05 for 900 seconds
+  (15 minutes) or below 49.90 or above 50.10 for 300 seconds
+  (5 minutes) the alert state becomes active.
+  The range is `49.95,50.05,900,49.90,50.10,300` for continental Europe, 
+  `49.80,50.20,600`
+  for GB, IE, and NI, and `49.90,50.10,300` for Northern Europe according
+  to Commission Regulation (EU) 2017/1485, annex III. The standard for other 
+  parts of the world are unknown to the author.
+* `grid_frequency_emergency_limits`: limits of grid frequency. Optional. If provided,
   a list of 2 values, the lower limit and the upper limit, both are 
-  inclusive, default `49.82,50.18`. While the grid frequency is out of those
+  inclusive, default `49.80,50.20`. While the grid frequency is out of those
   limits, the time is reported as 'grid not in order' in `pmGridOkDur`
   and `pmGridNotOkDur`. Requires `grid_frequency_source` to be set.
-  Set it to `0,100` to switch it off.
+  Set it to `0,100` to switch it off. The range is `49.80,50.20` for
+  continental Europe, `49.50,50.50` for GB, IE, NI, and Northern Europe
+  according to Commission Regulation (EU) 2017/1485, annex V. The range
+  for other parts of the world is unknown to the author.
 * `grid_voltage_limits`: limits of grid voltage. Optional. If provided,
   a list of 2 values, the lower limit and the upper limit, both are
   inclusive, default `207.0,253.0`. While one of the grid voltages is out
@@ -496,6 +515,7 @@ Tag | Unit | Description
 Tag | Unit | Description
 ----|------|--------------
 `gridFrequency` | Hz | grid frequency as defined by the `grid_frequency_source` configuration entry (The value is `None` in island mode, if the frequency is measured in the house grid.)
+`gridFrequencyAlert` | code | grid frequency alert state, avaialable only for at least 2 decimals of frequency, 0=normal, 1=alert1, 2=alert2, 3=emergency
 
 ### Sun
 
@@ -816,8 +836,20 @@ To show a diagram about solar course you could use the following configuration:
 
 If the ´grid_frequency_source` configuration parameter is set, this
 extension monitors the grid frequency for readings out of range.
-The acceptable range is set by the `grid_frequency_limits` configuration
-key, which has the default of 49.82 to 50.18, if not set.
+There are 2 levels of range violation:
+* **alert**: The range is set by the `grid_frequency_alert_limits`
+  configuration key. 2 sets of limits are possible. Refer to you local
+  transmission grid operator for the limits that apply to your
+  region.
+* **emergency**: The acceptable range is set by the 
+  `grid_frequency_emergency_limits` configuration
+  key, which has the default of 49.80 to 50.20, if not set.
+
+The `gridFrequencyAlert` observation type shows the state of the grid:
+* `0`: normal operation
+* `1`: alert level 1
+* `2`: alert level 2
+* `3`: emergency state
 
 You need at least 2 decimals of frequency to use this feature. Otherwise
 it makes no sense because of the limits.
@@ -851,3 +883,5 @@ infrequent to reveal anything of interest.
 * [photovoltaics icons](https://github.com/roe-dl/photovoltaicsicons)
 * [Python hoymiles-wifi driver](https://pypi.org/project/hoymiles-wifi/)
 * [Shelly API documentation](https://shelly-api-docs.shelly.cloud/gen2/)
+* [Commission Reguluation (EU) 2017/1485](https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:32017R1485&qid=1796729318856)
+* [Systemschutzplan der vier deutschen Übertragungsnetzbetreiber](https://www.netztransparenz.de/xspproxy/api/staticfiles/ntp-relaunch/dokumente/strommarktdesign/emergency%20and%20restoration/veroeffentlichung_systemschutzplan/systemschutzplan_der_uenb_2020_hauptdokument.pdf)
